@@ -1,5 +1,4 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { solveSat } from './sat.ts';
 import { beliefSolve, repair } from './belief.ts';
 
 const inputDirectory = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -65,7 +64,7 @@ function analyze(line, grid, budget) {
     const value = grid[indices[position]];
     const base = position * states;
     const next = base + states;
-    for (let state = 0; state < states; state++) {
+    for (let state = Math.max(0, states - 1 - (length - position)); state <= Math.min(position, states - 1); state++) {
       const paths = forward[base + state];
       if (!paths) continue;
       if (value !== 1 && empty[state] >= 0) forward[next + empty[state]] += paths;
@@ -82,7 +81,7 @@ function analyze(line, grid, budget) {
     const next = base + states;
     let black = 0;
     let white = 0;
-    for (let state = 0; state < states; state++) {
+    for (let state = Math.max(0, states - 1 - (length - position)); state <= Math.min(position, states - 1); state++) {
       const blackPaths = value !== 2 && filled[state] >= 0 ? backward[next + filled[state]] : 0;
       const whitePaths = value !== 1 && empty[state] >= 0 ? backward[next + empty[state]] : 0;
       backward[base + state] = blackPaths + whitePaths;
@@ -97,7 +96,7 @@ function analyze(line, grid, budget) {
   return 1;
 }
 
-function propagate(lines, grid, width, height, budget, initial, reasons) {
+function propagate(lines, grid, width, height, budget, initial) {
   const queue = initial ? [...initial] : lines.map((line, index) => index);
   const queued = new Uint8Array(lines.length);
   for (const index of queue) queued[index] = 1;
@@ -107,24 +106,10 @@ function propagate(lines, grid, width, height, budget, initial, reasons) {
     const line = lines[index];
     const previous = line.indices.map(cell => grid[cell]);
     const status = analyze(line, grid, budget);
-    if (status !== 1) {
-      if (status === 0 && reasons) {
-        budget.conflict = 0n;
-        for (const cell of line.indices) budget.conflict |= reasons[cell];
-      }
-      return status;
-    }
-    let explanation = null;
+    if (status !== 1) return status;
     for (let position = 0; position < line.indices.length; position++) {
       const cell = line.indices[position];
       if (previous[position] === grid[cell]) continue;
-      if (reasons) {
-        if (explanation === null) {
-          explanation = 0n;
-          for (let source = 0; source < line.indices.length; source++) if (previous[source]) explanation |= reasons[line.indices[source]];
-        }
-        reasons[cell] = explanation;
-      }
       const crossing = index < height ? height + cell % width : Math.floor(cell / width);
       if (!queued[crossing]) {
         queued[crossing] = 1;
@@ -239,98 +224,43 @@ function solve(puzzle, limit, initialGrid = null) {
   const answer = search(initialGrid ? initialGrid.slice() : new Uint8Array(width * height));
   return { grid: answer ?? best, solved: answer !== null, work: budget.work, nodes: budget.nodes, known: bestKnown };
 }
-
-function solveBackjump(puzzle, limit) {
-  const { width, height, clues } = puzzle;
-  const lines = [];
-  for (let row = 0; row < height; row++) lines.push(makeLine(Array.from({ length: width }, (_, column) => row * width + column), clues[row]));
-  for (let column = 0; column < width; column++) lines.push(makeLine(Array.from({ length: height }, (_, row) => row * width + column), clues[height + column]));
-  const budget = { work: 0, limit, nodes: 0, conflict: 0n };
-  let best = new Uint8Array(width * height);
-  let bestKnown = 0;
-  function visit(grid, reasons, depth) {
-    budget.nodes++;
-    const status = propagate(lines, grid, width, height, budget, null, reasons);
-    if (status < 0) return null;
-    if (!status) return budget.conflict;
-    let unknown = 0;
-    for (const value of grid) if (!value) unknown++;
-    if (grid.length - unknown > bestKnown) {
-      best = grid.slice();
-      bestKnown = grid.length - unknown;
-    }
-    if (!unknown) return grid;
-    let chosen = -1;
-    let smallest = Infinity;
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index];
-      if (line.count > 1 && line.count < smallest && line.indices.some(cell => !grid[cell])) {
-        chosen = index;
-        smallest = line.count;
-      }
-    }
-    const line = lines[chosen];
-    let cell = -1;
-    let preferred = 1;
-    let certainty = -1;
-    for (let position = 0; position < line.indices.length; position++) {
-      const index = line.indices[position];
-      if (grid[index]) continue;
-      const row = Math.floor(index / width);
-      const column = index % width;
-      const blackRow = lines[row].probabilities[column];
-      const blackColumn = lines[height + column].probabilities[row];
-      const black = blackRow * blackColumn;
-      const white = (1 - blackRow) * (1 - blackColumn);
-      const probability = black / (black + white);
-      if (Math.abs(probability - 0.5) > certainty) {
-        certainty = Math.abs(probability - 0.5);
-        cell = index;
-        preferred = probability >= 0.5 ? 1 : 2;
-      }
-    }
-    const decision = 1n << BigInt(depth);
-    let conflict = 0n;
-    for (const value of [preferred, 3 - preferred]) {
-      const branch = grid.slice();
-      const evidence = reasons.slice();
-      branch[cell] = value;
-      evidence[cell] = decision;
-      const result = visit(branch, evidence, depth + 1);
-      if (result === null || typeof result !== 'bigint') return result;
-      if (!(result & decision)) return result;
-      conflict |= result;
-    }
-    return conflict & ~decision;
-  }
-  const answer = visit(new Uint8Array(width * height), Array(width * height).fill(0n), 0);
-  const solved = answer !== null && typeof answer !== 'bigint';
-  return { grid: solved ? answer : best, solved, work: budget.work, nodes: budget.nodes, known: bestKnown };
-}
-
 const puzzles = readdirSync(inputDirectory).sort().map(readPuzzle).sort((left, right) => left.width * left.height - right.width * right.height || left.id.localeCompare(right.id));
-let remainingWork = 5_000_000_000;
-for (const puzzle of puzzles) {
-  let result = { grid: new Uint8Array(puzzle.width * puzzle.height), solved: false, work: 0, nodes: 0, known: 0 };
+let remainingWork = 10_000_000_000;
+const records = puzzles.map(puzzle => ({ puzzle, result: { grid: new Uint8Array(puzzle.width * puzzle.height), solved: false, work: 0, nodes: 0, known: 0, violations: Infinity }, spent: 0 }));
+for (const record of records) {
+  const { puzzle } = record;
   if (puzzle.width <= 50 && puzzle.height <= 50 && remainingWork > 0) {
-    result = solve(puzzle, Math.min(100_000_000, Math.floor(remainingWork / 4)));
-    remainingWork -= result.work * 4;
+    record.result = solve(puzzle, Math.min(100_000_000, Math.floor(remainingWork / 4)));
+    record.spent += record.result.work * 4;
+    remainingWork = Math.max(0, remainingWork - record.result.work * 4);
   }
-  if (!result.solved && remainingWork > 0) {
-    const belief = beliefSolve(puzzle, makeLine, propagate, Math.min(600_000_000, remainingWork), true);
-    remainingWork -= belief.work;
-    result = { ...belief, nodes: belief.iterations, known: belief.grid.length };
-    if (!result.solved && remainingWork > 0) {
-      const corrected = repair(puzzle, belief, solve, Math.min(180_000_000, Math.floor(remainingWork / 4)));
-      remainingWork -= corrected.work * 4;
-      if (corrected.solved) result = corrected;
-    }
-    if (!result.solved && remainingWork > 0) {
-      const corrected = solveSat(puzzle, makeLine, analyze, propagate, Math.min(100_000_000, Math.floor(remainingWork / 7)), 'lazy', belief.probabilities);
-      remainingWork -= corrected.work * 7;
-      if (corrected.solved) result = corrected;
+}
+const trajectories = [
+  { limit: 800_000_000, damping: 0.85, scale: 700, cap: 0.35, rate: 0.07 },
+  { limit: 600_000_000 },
+  { limit: 800_000_000, damping: 0.5, scale: 450, cap: 0.4, rate: 0.06 },
+  { limit: 800_000_000, damping: 0.7, scale: 500, cap: 0.3, rate: 0.07 },
+  { limit: 800_000_000, damping: 0.85, scale: 700, cap: 0.35, rate: 0.07, perturb: 0.2, stall: 25 },
+];
+for (let phase = 0; phase < trajectories.length && remainingWork > 0; phase++) {
+  const pending = records.filter(record => !record.result.solved);
+  for (let index = 0; index < pending.length && remainingWork > 0; index++) {
+    const record = pending[index];
+    const { puzzle } = record;
+    const allowance = Math.min(trajectories[phase].limit, Math.floor(remainingWork / (pending.length - index)));
+    const belief = beliefSolve(puzzle, makeLine, propagate, allowance, true, trajectories[phase]);
+    record.spent += belief.work;
+    remainingWork = Math.max(0, remainingWork - belief.work);
+    if (belief.solved || belief.violations < (record.result.violations ?? Infinity)) record.result = { ...belief, nodes: belief.iterations, known: belief.grid.length, phase };
+    if (!belief.solved && belief.violations <= 16 && remainingWork > 0) {
+      const corrected = repair(puzzle, belief, solve, Math.min(50_000_000, Math.floor(remainingWork / (4 * (pending.length - index)))));
+      record.spent += corrected.work * 4;
+      remainingWork = Math.max(0, remainingWork - corrected.work * 4);
+      if (corrected.solved) record.result = { ...corrected, phase };
     }
   }
+}
+for (const { puzzle, result, spent } of records) {
   const rows = [];
   for (let row = 0; row < puzzle.height; row++) {
     let text = '';
@@ -339,5 +269,5 @@ for (const puzzle of puzzles) {
   }
   mkdirSync(`${outputDirectory}/${puzzle.id}`, { recursive: true });
   writeFileSync(`${outputDirectory}/${puzzle.id}/solution.txt`, rows.join('\n') + '\n');
-  console.error(`${puzzle.id} ${puzzle.width}x${puzzle.height} solved=${result.solved} work=${result.work} nodes=${result.nodes} known=${result.known} remaining=${remainingWork}`);
+  console.error(`${puzzle.id} ${puzzle.width}x${puzzle.height} solved=${result.solved} work=${spent} nodes=${result.nodes} known=${result.known} phase=${result.phase ?? 'exact'} remaining=${remainingWork}`);
 }

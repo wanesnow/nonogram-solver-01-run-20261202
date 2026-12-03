@@ -12,97 +12,33 @@ function matches(grid, indices, clue) {
   return block === clue.length;
 }
 
-function message(line, incoming, outgoing, fixed, fields, damping) {
-  const { indices, states, empty, filled, forward, backward } = line;
-  const weights = line.probabilities;
-  for (let position = 0; position < indices.length; position++) {
-    const cell = indices[position];
-    const black = incoming[cell] * fields[cell];
-    const white = (1 - incoming[cell]) * (1 - fields[cell]);
-    weights[position] = Math.max(1e-10, Math.min(1 - 1e-10, black / (black + white)));
-  }
-  forward.fill(0);
-  backward.fill(0);
-  forward[0] = 1;
-  for (let position = 0; position < indices.length; position++) {
-    const base = position * states;
-    const next = base + states;
-    const value = fixed[indices[position]];
-    const probability = weights[position];
-    for (let state = 0; state < states; state++) {
-      const paths = forward[base + state];
-      if (!paths) continue;
-      if (value !== 1 && empty[state] >= 0) forward[next + empty[state]] += paths * (1 - probability);
-      if (value !== 2 && filled[state] >= 0) forward[next + filled[state]] += paths * probability;
-    }
-    let total = 0;
-    for (let state = 0; state < states; state++) total += forward[next + state];
-    if (!total) return Infinity;
-    for (let state = 0; state < states; state++) forward[next + state] /= total;
-  }
-  backward[indices.length * states + states - 1] = 1;
-  for (let position = indices.length - 1; position >= 0; position--) {
-    const base = position * states;
-    const next = base + states;
-    const value = fixed[indices[position]];
-    const probability = weights[position];
-    let total = 0;
-    for (let state = 0; state < states; state++) {
-      const black = value !== 2 && filled[state] >= 0 ? backward[next + filled[state]] * probability : 0;
-      const white = value !== 1 && empty[state] >= 0 ? backward[next + empty[state]] * (1 - probability) : 0;
-      backward[base + state] = black + white;
-      total += black + white;
-    }
-    if (!total) return Infinity;
-    for (let state = 0; state < states; state++) backward[base + state] /= total;
-  }
-  let change = 0;
-  for (let position = 0; position < indices.length; position++) {
-    const cell = indices[position];
-    if (fixed[cell]) {
-      outgoing[cell] = fixed[cell] === 1 ? 1 : 0;
-      continue;
-    }
-    const base = position * states;
-    const next = base + states;
-    let black = 0;
-    let white = 0;
-    for (let state = 0; state < states; state++) {
-      const paths = forward[base + state];
-      if (filled[state] >= 0) black += paths * backward[next + filled[state]];
-      if (empty[state] >= 0) white += paths * backward[next + empty[state]];
-    }
-    if (!(black + white)) return Infinity;
-    const probability = black / (black + white);
-    const updated = Math.max(1e-10, Math.min(1 - 1e-10, outgoing[cell] + damping * (probability - outgoing[cell])));
-    change = Math.max(change, Math.abs(updated - outgoing[cell]));
-    outgoing[cell] = updated;
-  }
-  return change;
-}
-
-export function beliefSolve(puzzle, makeLine, propagate, limit, reinforced = false) {
+export function beliefSolve(puzzle, makeLine, propagate, limit, reinforced = false, options = {}) {
   const { width, height, clues } = puzzle;
   const lines = [];
   for (let row = 0; row < height; row++) lines.push(makeLine(Array.from({ length: width }, (_, column) => row * width + column), clues[row]));
   for (let column = 0; column < width; column++) lines.push(makeLine(Array.from({ length: height }, (_, row) => row * width + column), clues[height + column]));
-  const fixed = new Uint8Array(width * height);
+  let fixed = new Uint8Array(width * height);
   const budget = { work: 0, limit };
-  propagate(lines, fixed, width, height, budget);
-  const rowMessages = new Float64Array(fixed.length).fill(0.5);
-  const columnMessages = new Float64Array(fixed.length).fill(0.5);
-  const fields = new Float64Array(fixed.length).fill(0.5);
+  const status = propagate(lines, fixed, width, height, budget);
+  if (status !== 1) return { grid: fixed, solved: false, probabilities: new Float64Array(fixed.length).fill(0.5), work: budget.work, iterations: 0, violations: Infinity, contradiction: status === 0 };
+  const native = prepareMessages(lines, width, height, fixed);
+  fixed = native.fixed;
+  const { rowMessages, columnMessages, fields } = native;
+  const damping = options.damping ?? 0.3;
+  let state = 173;
   let best = fixed.slice();
   let probabilities = new Float64Array(fixed.length).fill(0.5);
   let bestViolations = Infinity;
   let iteration = 0;
+  let improved = 0;
+  let perturbed = 0;
   for (; iteration < 500; iteration++) {
     let change = 0;
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       budget.work += line.indices.length * line.states * 7;
       if (budget.work > limit) return { grid: best, solved: false, probabilities, work: budget.work, iterations: iteration, violations: bestViolations };
-      change = Math.max(change, message(line, index < height ? columnMessages : rowMessages, index < height ? rowMessages : columnMessages, fixed, fields, 0.3));
+      change = Math.max(change, native.message(index, damping));
     }
     const grid = new Uint8Array(fixed.length);
     const current = new Float64Array(fixed.length);
@@ -123,18 +59,30 @@ export function beliefSolve(puzzle, makeLine, propagate, limit, reinforced = fal
       bestViolations = violations;
       best = grid;
       probabilities = current;
+      improved = iteration;
     }
     if (!violations) return { grid, solved: true, probabilities: current, work: budget.work, iterations: iteration + 1, violations };
     if (reinforced && iteration >= 30) {
-      const strength = Math.min(0.35, (iteration - 29) / 700);
+      const strength = Math.min(options.cap ?? 0.35, (iteration - 29) / (options.scale ?? 700));
       for (let cell = 0; cell < fixed.length; cell++) {
         const probability = Math.max(1e-8, Math.min(1 - 1e-8, current[cell]));
         const odds = Math.pow(probability / (1 - probability), strength);
         const target = odds / (1 + odds);
-        fields[cell] += 0.05 * (target - fields[cell]);
+        fields[cell] += (options.rate ?? 0.05) * (target - fields[cell]);
       }
     }
     if (!reinforced && change < 1e-10) break;
+    if (options.perturb && iteration >= 80 && iteration - improved >= (options.stall ?? 40) && iteration - perturbed >= (options.stall ?? 40)) {
+      const bad = lines.map((line, index) => !matches(grid, line.indices, clues[index]));
+      for (let cell = 0; cell < fixed.length; cell++) {
+        if (fixed[cell] || !bad[Math.floor(cell / width)] && !bad[height + cell % width]) continue;
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        fields[cell] = 0.5 + options.perturb * (state / 4294967296 - 0.5);
+        rowMessages[cell] = 0.5 + 0.7 * (rowMessages[cell] - 0.5);
+        columnMessages[cell] = 0.5 + 0.7 * (columnMessages[cell] - 0.5);
+      }
+      perturbed = iteration;
+    }
   }
   return { grid: best, solved: false, probabilities, work: budget.work, iterations: iteration, violations: bestViolations };
 }
@@ -168,3 +116,4 @@ export function repair(puzzle, belief, exactSolve, limit) {
   }
   return { grid: belief.grid, solved: false, work, nodes };
 }
+import { prepareMessages } from './messages.ts';
