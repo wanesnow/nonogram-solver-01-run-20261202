@@ -260,6 +260,14 @@ for (let phase = 0; phase < trajectories.length && remainingWork > 0; phase++) {
     }
   }
 }
+for (const record of records) {
+  const { puzzle } = record;
+  if (record.result.solved || puzzle.width > 50 || puzzle.height > 50 || remainingWork <= 400_000_000) continue;
+  const retried = solve(puzzle, Math.min(200_000_000, Math.floor(remainingWork / 4)));
+  record.spent += retried.work * 4;
+  remainingWork = Math.max(0, remainingWork - retried.work * 4);
+  if (retried.solved) record.result = { ...retried, phase: 'exact-retry' };
+}
 for (const { puzzle, result, spent } of records) {
   const rows = [];
   for (let row = 0; row < puzzle.height; row++) {
